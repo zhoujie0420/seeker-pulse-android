@@ -1,0 +1,152 @@
+name: Android APK Build, Release & Emulator Demo
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android SDK 37 and licenses
+        run: |
+          SDK_MANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDK_MANAGER" ]; then
+            yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDK_MANAGER" "platforms;android-37" "build-tools;37.0.0" || true
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Stage release APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk SeekerPulse-v1.0.0-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: seekerpulse-apk
+          path: SeekerPulse-v1.0.0-debug.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release v1.0.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: SeekerPulse v1.0.0
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: SeekerPulse-v1.0.0-debug.apk
+
+  emulator-demo:
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: seekerpulse-apk
+
+      - name: Enable KVM if available
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm || true
+            sudo chmod 666 /dev/kvm || true
+          else
+            echo "No /dev/kvm on runner; using software emulation"
+          fi
+
+      - name: Run Emulator Walkthrough & Capture Media
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: false
+          script: |
+            set -e
+            FAKE_WALLET_URL=$(curl -sL "https://api.github.com/repos/solana-mobile/mobile-wallet-adapter/releases/latest" \
+              | grep -Eo 'https://[^"]+fakewallet[^"]*\.apk' | head -n 1 || true)
+            if [ -n "$FAKE_WALLET_URL" ]; then
+              echo "Downloading Fake Wallet from $FAKE_WALLET_URL"
+              curl -sL "$FAKE_WALLET_URL" -o fakewallet.apk && adb install -r fakewallet.apk || true
+            fi
+
+            adb install -r SeekerPulse-v1.0.0-debug.apk
+            adb shell pm grant com.seekerpulse.app android.permission.POST_NOTIFICATIONS || true
+
+            # Launch SeekerPulse main screen
+            adb shell am start -n com.seekerpulse.app/.MainActivity
+            sleep 5
+            adb exec-out screencap -p > shot_1.png
+
+            # Scroll down to Risk Radar & Seeker Wallet card
+            adb shell input swipe 540 1750 540 900 450
+            sleep 2
+            adb exec-out screencap -p > shot_2.png
+
+            # Scroll further to Trending Long-Tail Pools
+            adb shell input swipe 540 1750 540 900 450
+            sleep 2
+            adb exec-out screencap -p > shot_3.png
+
+            # Test ACTION_SEND share sheet receiver with BONK mint
+            adb shell am start -a android.intent.action.SEND -t text/plain \
+              --es android.intent.extra.TEXT "https://dexscreener.com/solana/DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" \
+              -n com.seekerpulse.app/.MainActivity
+            sleep 4
+            adb exec-out screencap -p > shot_4.png
+
+            # Record 18-second vertical phone walkthrough
+            adb shell am start -n com.seekerpulse.app/.MainActivity
+            sleep 2
+            adb shell screenrecord --time-limit 18 /sdcard/demo.mp4 &
+            REC_PID=$!
+            sleep 3
+            adb shell input swipe 540 1650 540 850 600
+            sleep 4
+            adb shell input swipe 540 1650 540 850 600
+            sleep 4
+            adb shell input swipe 540 850 540 1650 600
+            wait $REC_PID || true
+            adb pull /sdcard/demo.mp4 demo.mp4 || true
+
+      - name: Upload emulator screenshots and demo video
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-media
+          path: |
+            shot_*.png
+            demo.mp4
+          if-no-files-found: warn
+          retention-days: 30

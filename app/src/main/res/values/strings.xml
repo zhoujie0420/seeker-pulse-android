@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">SeekerPulse</string>
+    <string name="widget_name">SeekerPulse Risk Watchlist</string>
+    <string name="widget_description">Live Solana token price, 24h change, and SeekerPulse risk badge powered by CoinGecko API.</string>
+    <string name="notification_channel_name">SeekerPulse Risk Alerts</string>
+    <string name="notification_channel_desc">Local push alerts when a scanned Solana token crosses a volatility or risk threshold.</string>
+</resources>
