@@ -74,6 +74,11 @@ jobs:
         with:
           name: seekerpulse-apk
 
+      - name: Install QEMU Audio and X11 shared libraries for Ubuntu 24.04
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpulse0 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6
+
       - name: Enable KVM if available
         run: |
           if [ -e /dev/kvm ]; then
@@ -91,60 +96,132 @@ jobs:
           api-level: 34
           arch: x86_64
           profile: pixel_6
-          # GitHub's hosted Linux runners may boot the first AVD slowly; the
-          # default 10-minute limit was reached before the walkthrough ran.
-          emulator-boot-timeout: 1200
+          emulator-boot-timeout: 600
           emulator-options: -no-snapshot-save -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: false
           script: |
             set -e
-            FAKE_WALLET_URL=$(curl -sL "https://api.github.com/repos/solana-mobile/mobile-wallet-adapter/releases/latest" \
-              | grep -Eo 'https://[^"]+fakewallet[^"]*\.apk' | head -n 1 || true)
-            if [ -n "$FAKE_WALLET_URL" ]; then
-              echo "Downloading Fake Wallet from $FAKE_WALLET_URL"
-              curl -sL "$FAKE_WALLET_URL" -o fakewallet.apk && adb install -r fakewallet.apk || true
-            fi
+            FAKE_WALLET_URL="https://github.com/solana-mobile/mobile-wallet-adapter/releases/download/%40solana-mobile/wallet-standard-mobile%400.7.2/fakewallet-v1-debug.apk"
+            echo "Downloading official Solana Mobile Fake Wallet..."
+            curl -fL "$FAKE_WALLET_URL" -o fakewallet.apk && adb install -r fakewallet.apk || echo "Fake wallet install skipped"
 
             adb install -r SeekerPulse-v1.0.0-debug.apk
             adb shell pm grant com.seekerpulse.app android.permission.POST_NOTIFICATIONS || true
 
-            # Launch SeekerPulse main screen
-            adb shell am start -n com.seekerpulse.app/.MainActivity
-            sleep 5
-            adb exec-out screencap -p > shot_1.png
+            cat << 'PYEOF' > walkthrough.py
+            import re, subprocess, time, xml.etree.ElementTree as ET
 
-            # Scroll down to Risk Radar & Seeker Wallet card
-            adb shell input swipe 540 1750 540 900 450
-            sleep 2
-            adb exec-out screencap -p > shot_2.png
+            def sh(cmd):
+                return subprocess.run(cmd, shell=True, capture_output=True, text=True)
 
-            # Scroll further to Trending Long-Tail Pools
-            adb shell input swipe 540 1750 540 900 450
-            sleep 2
-            adb exec-out screencap -p > shot_3.png
+            def screencap(name):
+                subprocess.run(f"adb exec-out screencap -p > {name}", shell=True, check=False)
+                print("Saved", name)
 
-            # Test ACTION_SEND share sheet receiver with BONK mint
-            adb shell am start -a android.intent.action.SEND -t text/plain \
-              --es android.intent.extra.TEXT "https://dexscreener.com/solana/DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" \
-              -n com.seekerpulse.app/.MainActivity
-            sleep 4
-            adb exec-out screencap -p > shot_4.png
+            def dump_nodes():
+                sh("adb shell uiautomator dump /sdcard/ui.xml")
+                res = sh("adb shell cat /sdcard/ui.xml")
+                xml_str = res.stdout.strip()
+                if not xml_str.startswith("<?xml"):
+                    idx = xml_str.find("<?xml")
+                    if idx >= 0:
+                        xml_str = xml_str[idx:]
+                nodes = []
+                try:
+                    root = ET.fromstring(xml_str)
+                    for el in root.iter("node"):
+                        txt = (el.attrib.get("text") or "").strip()
+                        desc = (el.attrib.get("content-desc") or "").strip()
+                        b = el.attrib.get("bounds") or ""
+                        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", b)
+                        if m and (txt or desc):
+                            x = (int(m.group(1)) + int(m.group(3))) // 2
+                            y = (int(m.group(2)) + int(m.group(4))) // 2
+                            nodes.append((txt, desc, x, y))
+                except Exception as e:
+                    print("XML parse warning:", e)
+                print("Visible UI labels:", [(t or d, x, y) for (t, d, x, y) in nodes[:25]])
+                return nodes
 
-            # Record 18-second vertical phone walkthrough
-            adb shell am start -n com.seekerpulse.app/.MainActivity
-            sleep 2
-            adb shell screenrecord --time-limit 18 /sdcard/demo.mp4 &
-            REC_PID=$!
-            sleep 3
-            adb shell input swipe 540 1650 540 850 600
-            sleep 4
-            adb shell input swipe 540 1650 540 850 600
-            sleep 4
-            adb shell input swipe 540 850 540 1650 600
-            wait $REC_PID || true
-            adb pull /sdcard/demo.mp4 demo.mp4 || true
+            def tap_any(patterns):
+                nodes = dump_nodes()
+                for pat in patterns:
+                    rx = re.compile(pat, re.I)
+                    for txt, desc, x, y in nodes:
+                        if rx.search(txt) or rx.search(desc):
+                            print(f"Tapping '{txt or desc}' at ({x}, {y}) matching /{pat}/")
+                            sh(f"adb shell input tap {x} {y}")
+                            return True
+                return False
 
-      - name: Upload emulator screenshots and demo video
+            # Launch SeekerPulse and wait for live CoinGecko fetch
+            sh("adb shell am start -n com.seekerpulse.app/.MainActivity")
+            time.sleep(5)
+
+            # Start 32-second screen recording
+            rec = subprocess.Popen("adb shell screenrecord --bit-rate 6000000 --time-limit 32 /sdcard/demo.mp4", shell=True)
+            time.sleep(2)
+            screencap("shot_1.png")
+
+            # Tap Pin to Widget if visible, then scroll to Seeker Mobile Wallet Adapter card
+            tap_any([r"Pin to Widget"])
+            time.sleep(1)
+            sh("adb shell input swipe 540 1800 540 850 500")
+            time.sleep(2)
+
+            # Tap Seeker Connect button
+            if not tap_any([r"^Connect", r"Seeker", r"Wallet"]):
+                sh("adb shell input swipe 540 1600 540 900 450")
+                time.sleep(1.5)
+                tap_any([r"Connect", r"Seeker"])
+            time.sleep(3)
+
+            # Handle Fake Wallet chooser or authorization dialog
+            for _ in range(3):
+                nodes = dump_nodes()
+                labels = " | ".join((t or d) for t, d, _, _ in nodes)
+                if re.search(r"Fake Wallet", labels, re.I) and re.search(r"Just once|Always", labels, re.I):
+                    tap_any([r"Fake Wallet"])
+                    time.sleep(0.8)
+                    tap_any([r"Just once", r"Always"])
+                    time.sleep(2.5)
+                elif tap_any([r"^Authorize$", r"Authorize", r"^Approve$", r"^Allow$", r"^Connect$"]):
+                    time.sleep(2.5)
+                else:
+                    break
+
+            screencap("shot_2.png")
+
+            # Tap Sign Risk Receipt if wallet connected
+            if tap_any([r"Sign Risk Receipt", r"^Sign"]):
+                time.sleep(3)
+                for _ in range(2):
+                    if tap_any([r"Sign", r"Authorize", r"Approve", r"Allow"]):
+                        time.sleep(2.5)
+                    else:
+                        break
+            else:
+                tap_any([r"Send Risk Alert"])
+                time.sleep(1.5)
+
+            screencap("shot_3.png")
+
+            # Test ACTION_SEND share intent with BONK mint URL
+            sh('adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://dexscreener.com/solana/DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" -n com.seekerpulse.app/.MainActivity')
+            time.sleep(3.5)
+            sh("adb shell input swipe 540 1800 540 800 550")
+            time.sleep(2)
+            screencap("shot_4.png")
+
+            rec.wait(timeout=40)
+            time.sleep(1)
+            sh("adb pull /sdcard/demo.mp4 demo.mp4")
+            PYEOF
+
+            python3 walkthrough.py
+            ls -lh shot_*.png demo.mp4
+
+      - name: Upload emulator screenshots and demo video artifact
         uses: actions/upload-artifact@v4
         with:
           name: emulator-media
@@ -153,3 +230,14 @@ jobs:
             demo.mp4
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Attach emulator media to GitHub Release v1.0.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          files: |
+            shot_1.png
+            shot_2.png
+            shot_3.png
+            shot_4.png
+            demo.mp4
