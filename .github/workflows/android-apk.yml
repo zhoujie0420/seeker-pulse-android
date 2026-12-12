@@ -91,6 +91,9 @@ jobs:
           api-level: 34
           arch: x86_64
           profile: pixel_6
+          # GitHub's hosted Linux runners may boot the first AVD slowly; the
+          # default 10-minute limit was reached before the walkthrough ran.
+          emulator-boot-timeout: 1200
           emulator-options: -no-snapshot-save -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: false
           script: |
